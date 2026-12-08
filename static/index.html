@@ -4,29 +4,34 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>YAML Medic</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --text: #1c2330; --muted: #667085;
     --line: #dde1e8; --accent: #0f766e; --accent-fg: #ffffff;
     --ok: #15803d; --okbg: #dcfce7; --bad: #b91c1c; --badbg: #fee2e2;
-    --warn: #a16207; --warnbg: #fef3c7;
+    --warn: #a16207; --warnbg: #fef3c7; --info: #1d4ed8; --infobg: #dbeafe;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #0e1218; --panel: #161b24; --text: #e6e9ef; --muted: #8b95a7;
       --line: #263042; --accent: #2dd4bf; --accent-fg: #06201c;
       --ok: #4ade80; --okbg: #12301f; --bad: #f87171; --badbg: #3a1717;
-      --warn: #fbbf24; --warnbg: #36290c;
+      --warn: #fbbf24; --warnbg: #36290c; --info: #93c5fd; --infobg: #172554;
     }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
   header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-           padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+           padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .logo { width: 36px; height: 36px; border-radius: 9px; display: block; }
   h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
   h1 span { color: var(--accent); }
   .sub { color: var(--muted); font-size: 13px; }
+  header .tagline { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 700px) { header .tagline { display: none; } }
   .spacer { flex: 1; }
   select, button { font: inherit; border-radius: 8px; border: 1px solid var(--line);
                    background: var(--panel); color: var(--text); padding: 7px 12px; cursor: pointer; }
@@ -37,7 +42,7 @@
   .pane { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
           display: flex; flex-direction: column; min-height: 0; }
   .pane-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px;
-               border-bottom: 1px solid var(--line); font-weight: 600; }
+               border-bottom: 1px solid var(--line); font-weight: 600; flex-wrap: wrap; }
   textarea { width: 100%; height: 56vh; min-height: 320px; resize: vertical; border: 0; outline: 0;
              background: transparent; color: var(--text); padding: 14px; border-radius: 0 0 12px 12px;
              font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; tab-size: 4; white-space: pre; }
@@ -45,6 +50,7 @@
   .badge.ok { background: var(--okbg); color: var(--ok); }
   .badge.bad { background: var(--badbg); color: var(--bad); }
   .badge.idle { background: var(--line); color: var(--muted); }
+  .badge.info { background: var(--infobg); color: var(--info); }
   .notes { padding: 0 20px 24px; display: grid; gap: 12px; }
   .box { border-radius: 10px; padding: 10px 14px; font-size: 14px; }
   .box.err { background: var(--badbg); color: var(--bad); }
@@ -61,13 +67,14 @@
 </head>
 <body>
 <header>
+  <img class="logo" src="/logo.svg" alt="">
   <h1>YAML <span>Medic</span></h1>
-  <span class="sub">Plak kapotte YAML, kopieer de reparatie.</span>
-  <div class="spacer"></div>
+  <span class="sub tagline" title="Docker Compose, Dockhand, Home Assistant, ESPHome, Homepage, Kubernetes, GitHub Actions, ...">Plak kapotte YAML, kopieer de reparatie. Voor Docker Compose, Home Assistant, ESPHome, Homepage en meer.</span>
   <label class="sub" for="mode">Modus</label>
   <select id="mode">
-    <option value="homepage">Homepage services.yaml</option>
-    <option value="generic">Algemeen (alleen tabs &amp; witruimte)</option>
+    <option value="auto">Automatisch herkennen</option>
+    <option value="homepage">Homepage services.yaml forceren</option>
+    <option value="generic">Algemeen (zonder Homepage-herstel)</option>
   </select>
 </header>
 
@@ -79,6 +86,7 @@
   </section>
   <section class="pane">
     <div class="pane-head">Resultaat <span id="outBadge" class="badge idle">wacht</span>
+      <span id="kind" class="badge info" hidden></span>
       <div class="spacer"></div><button id="copy" class="primary">Kopieer</button></div>
     <textarea id="output" spellcheck="false" readonly placeholder="Hier verschijnt de gerepareerde YAML."></textarea>
   </section>
@@ -102,7 +110,7 @@ async function run() {
   const text = input.value;
   if (!text.trim()) {
     output.value = ""; badge($("inBadge"), "idle", "leeg"); badge($("outBadge"), "idle", "wacht");
-    ["err", "warn", "chg"].forEach((i) => ($(i).hidden = true));
+    ["err", "warn", "chg", "kind"].forEach((i) => ($(i).hidden = true));
     return;
   }
   const mine = ++seq;
@@ -117,19 +125,23 @@ async function run() {
   output.value = res.fixed || "";
   badge($("inBadge"), res.status === "valid" ? "ok" : "bad", res.status === "valid" ? "geldig" : "fout gevonden");
   badge($("outBadge"), res.ok ? "ok" : "bad",
-        res.status === "valid" ? "ongewijzigd" : res.ok ? "hersteld" : "niet te herstellen");
+        res.status === "valid" ? "ongewijzigd" : res.ok ? "hersteld" : "niet volledig hersteld");
+
+  const kind = $("kind");
+  if (res.kind_label) { kind.hidden = false; kind.textContent = "Herkend: " + res.kind_label; } else kind.hidden = true;
 
   const err = $("err");
   if (res.error) {
     err.hidden = false;
     err.textContent = "Kon niet automatisch herstellen. " +
-      (res.error.line ? `Regel ${res.error.line}, kolom ${res.error.column}: ` : "") + res.error.message;
+      (res.error.line ? `Regel ${res.error.line}, kolom ${res.error.column}: ` : "") + res.error.message +
+      " (Het resultaat hiernaast bevat de gedeeltelijke reparatie.)";
   } else err.hidden = true;
 
   const warn = $("warn");
   if (res.warnings && res.warnings.length) {
     warn.hidden = false;
-    warn.innerHTML = "<strong>Let op (geldige YAML, maar ongewoon voor Homepage):</strong><ul>" +
+    warn.innerHTML = "<strong>Let op (geldige YAML, maar mogelijk niet wat je bedoelt):</strong><ul>" +
       res.warnings.map((w) => `<li>${esc(w)}</li>`).join("") + "</ul>";
   } else warn.hidden = true;
 

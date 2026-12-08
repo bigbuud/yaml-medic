@@ -2,8 +2,15 @@ services:
   yaml-medic:
     build: .
     # or, once the GitHub workflow has pushed an image:
-    # image: ghcr.io/<your-github-user>/yaml-medic:latest
+    # image: ghcr.io/bigbuud/yaml-medic:latest
     container_name: yaml-medic
     ports:
       - "2222:2222"
     restart: unless-stopped
+    # Optional: show up automatically in Homepage (docker integration)
+    # labels:
+    #   - homepage.group=Tools
+    #   - homepage.name=YAML Medic
+    #   - homepage.icon=http://192.168.1.201:2222/logo.png
+    #   - homepage.href=http://192.168.1.201:2222/
+    #   - homepage.description=Repareer kapotte YAML

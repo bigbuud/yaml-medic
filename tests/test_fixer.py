@@ -4,9 +4,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import yaml  # noqa: E402
-
-from fixer import parse_error, repair  # noqa: E402
+from fixer import detect_kind, parse, repair  # noqa: E402
 
 BROKEN_KOMGA = (
     "- Media:\n"
@@ -27,7 +25,7 @@ BROKEN_KOMGA = (
     "        href: http://y/\n"
 )
 
-VALID = (
+VALID_HOMEPAGE = (
     "- Docker:\n"
     "    - Porttracker:\n"
     "        icon: mdi-lan-connect\n"
@@ -37,35 +35,59 @@ VALID = (
     "          fields: [\"a\", \"b\"]\n"
 )
 
+HA_TEMPLATE = (
+    "automation:\n"
+    "  - alias: Test\n"
+    "    trigger:\n"
+    "      - platform: state\n"
+    "        entity_id: sensor.x\n"
+    "    action:\n"
+    "      - service: notify.x\n"
+    "        data:\n"
+    "          message: {{ states('sensor.y') }}\n"
+)
 
-class RepairTests(unittest.TestCase):
+
+def data_of(res):
+    docs, err, _ = parse(res["fixed"])
+    assert err is None, err
+    return docs[0]
+
+
+class HomepageTests(unittest.TestCase):
     def test_broken_komga_is_repaired(self):
-        self.assertIsNotNone(parse_error(BROKEN_KOMGA))
         res = repair(BROKEN_KOMGA)
         self.assertEqual(res["status"], "fixed")
-        data = yaml.safe_load(res["fixed"])
-        komga = data[0]["Media"][1]["Komga"]
+        self.assertEqual(res["kind"], "homepage")
+        komga = data_of(res)[0]["Media"][1]["Komga"]
         self.assertEqual(komga["widget"]["type"], "komga")
         self.assertEqual(komga["widget"]["password"], "b")
-        self.assertEqual(data[0]["Media"][2]["Metube"]["icon"], "metube.png")
-        self.assertGreater(res["changes_total"], 0)
+        self.assertEqual(komga["widget"]["key"], "komgaapikey")
+        self.assertEqual(data_of(res)[0]["Media"][2]["Metube"]["icon"], "metube.png")
+        self.assertEqual(res["warnings"], [])
 
     def test_valid_input_is_untouched(self):
-        res = repair(VALID)
+        res = repair(VALID_HOMEPAGE)
         self.assertEqual(res["status"], "valid")
-        self.assertEqual(res["fixed"], VALID)
+        self.assertEqual(res["fixed"], VALID_HOMEPAGE)
         self.assertEqual(res["changes_total"], 0)
 
+    def test_warning_for_widget_without_type(self):
+        res = repair("- G:\n    - S:\n        widget:\n          url: http://x\n")
+        self.assertTrue(any("type" in w for w in res["warnings"]))
+
+
+class GenericTests(unittest.TestCase):
     def test_crlf_and_bom_are_cleaned(self):
-        res = repair("\ufeff" + VALID.replace("\n", "\r\n"))
+        res = repair("\ufeff" + VALID_HOMEPAGE.replace("\n", "\r\n"))
         self.assertTrue(res["ok"])
         self.assertNotIn("\r", res["fixed"])
         self.assertNotIn("\ufeff", res["fixed"])
 
-    def test_generic_mode_only_touches_whitespace(self):
+    def test_tabs_in_generic_mode(self):
         res = repair("a:\n\tb: 1\n", mode="generic")
         self.assertTrue(res["ok"])
-        self.assertEqual(yaml.safe_load(res["fixed"]), {"a": {"b": 1}})
+        self.assertEqual(data_of(res), {"a": {"b": 1}})
 
     def test_hopeless_input_fails_gracefully(self):
         res = repair("a: [1, 2\nb: {", mode="generic")
@@ -73,9 +95,85 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(res["status"], "failed")
         self.assertIsNotNone(res["error"])
 
-    def test_warning_for_widget_without_type(self):
-        res = repair("- G:\n    - S:\n        widget:\n          url: http://x\n")
-        self.assertTrue(any("type" in w for w in res["warnings"]))
+    def test_duplicate_keys_warning(self):
+        res = repair("a: 1\na: 2\n")
+        self.assertEqual(res["status"], "valid")
+        self.assertTrue(any("Dubbele sleutel 'a'" in w for w in res["warnings"]))
+
+    def test_missing_space_after_colon(self):
+        res = repair("services:\n  web:\n    image:nginx\n    restart: always\n")
+        self.assertTrue(res["ok"])
+        web = data_of(res)["services"]["web"]
+        self.assertEqual(web, {"image": "nginx", "restart": "always"})
+
+
+class ComposeTests(unittest.TestCase):
+    def test_misindented_compose(self):
+        broken = (
+            "services:\n"
+            "  web:\n"
+            "    image: nginx\n"
+            "   ports:\n"
+            "     - \"80:80\"\n"
+        )
+        res = repair(broken)
+        self.assertEqual(res["kind"], "compose")
+        self.assertTrue(res["ok"])
+        self.assertEqual(data_of(res)["services"]["web"]["ports"], ["80:80"])
+
+    def test_sexagesimal_port_warning(self):
+        res = repair("services:\n  ssh:\n    image: x\n    ports:\n      - 22:22\n")
+        self.assertTrue(any("22:22" in w for w in res["warnings"]))
+
+
+class HomeAssistantTests(unittest.TestCase):
+    def test_unquoted_template_is_quoted(self):
+        res = repair(HA_TEMPLATE)
+        self.assertEqual(res["kind"], "homeassistant")
+        self.assertTrue(res["ok"])
+        msg = data_of(res)["automation"][0]["action"][0]["data"]["message"]
+        self.assertEqual(msg, "{{ states('sensor.y') }}")
+
+    def test_custom_tags_are_valid(self):
+        text = "light: !include lights.yaml\nmqtt:\n  password: !secret mqtt_pw\n"
+        res = repair(text)
+        self.assertEqual(res["status"], "valid")
+        self.assertEqual(res["kind"], "homeassistant")
+
+    def test_block_scalar_is_preserved(self):
+        broken = (
+            "script:\n"
+            "  x:\n"
+            "    sequence:\n"
+            "      - service: persistent_notification.create\n"
+            "        data:\n"
+            "          message: |\n"
+            "            Line one: with colon\n"
+            "            {{ states('sensor.a') }}\n"
+            "     title: hi\n"
+        )
+        res = repair(broken)
+        self.assertTrue(res["ok"])
+        data = data_of(res)["script"]["x"]["sequence"][0]["data"]
+        self.assertEqual(data["message"], "Line one: with colon\n{{ states('sensor.a') }}\n")
+        self.assertEqual(data["title"], "hi")
+
+    def test_colon_in_plain_value_is_quoted(self):
+        res = repair("sensor:\n  - name: Energy: total\n    platform: x\n")
+        self.assertTrue(res["ok"])
+        self.assertEqual(data_of(res)["sensor"][0]["name"], "Energy: total")
+
+
+class DetectTests(unittest.TestCase):
+    def test_kinds(self):
+        self.assertEqual(detect_kind("esphome:\n  name: x\nwifi:\n  ssid: !secret s\n"), "esphome")
+        self.assertEqual(detect_kind("apiVersion: v1\nkind: Pod\n"), "kubernetes")
+        self.assertEqual(detect_kind("on: push\njobs:\n  a:\n    runs-on: x\n"), "actions")
+        self.assertEqual(detect_kind("name: x\nvalue: 1\n"), "generic")
+
+    def test_esphome_lambda_is_valid(self):
+        text = "esphome:\n  name: x\nsensor:\n  - platform: template\n    lambda: !lambda |-\n      return 1;\n"
+        self.assertEqual(repair(text)["status"], "valid")
 
 
 if __name__ == "__main__":
