@@ -4,6 +4,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import ai  # noqa: E402
 from fixer import detect_kind, parse, repair  # noqa: E402
 
 BROKEN_KOMGA = (
@@ -174,6 +175,77 @@ class DetectTests(unittest.TestCase):
     def test_esphome_lambda_is_valid(self):
         text = "esphome:\n  name: x\nsensor:\n  - platform: template\n    lambda: !lambda |-\n      return 1;\n"
         self.assertEqual(repair(text)["status"], "valid")
+
+
+def flat(text):
+    return "\n".join(line.lstrip() for line in text.split("\n"))
+
+
+COMPOSE = (
+    "services:\n  web:\n    image: nginx\n    ports:\n      - \"80:80\"\n    restart: always\n"
+    "  db:\n    image: postgres\n    environment:\n      A: b\nnetworks:\n  p:\n    external: true\n"
+)
+AUTOMATIONS = (
+    "- id: '1'\n  alias: a\n  triggers:\n    - trigger: time\n      at: '1'\n  actions:\n"
+    "    - choose:\n        - conditions:\n            - condition: state\n              entity_id: a.b\n"
+    "              state: 'on'\n          sequence:\n            - action: x.y\n      default:\n        - delay: 1\n"
+)
+HOMEPAGE = (
+    "- Media:\n    - Plex:\n        icon: p.png\n        widget:\n          type: plex\n          key: abc\n"
+    "- Infra:\n    - NAS:\n        href: http://z\n"
+)
+
+
+class StructureTests(unittest.TestCase):
+    def test_flattened_files_are_rebuilt(self):
+        for text in (COMPOSE, AUTOMATIONS, HOMEPAGE):
+            res = repair(flat(text))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(parse(res["fixed"])[0], parse(text)[0])
+
+    def test_sensible_files_are_untouched(self):
+        for text in (COMPOSE, AUTOMATIONS, HOMEPAGE):
+            self.assertEqual(repair(text)["status"], "valid")
+
+    def test_overindented_port(self):
+        res = repair("services:\n  a:\n    image: x\n    ports:\n    - 80:80\n      - 443:443\n")
+        self.assertEqual(data_of(res)["services"]["a"]["ports"], ["80:80", "443:443"])
+
+    def test_small_fixes(self):
+        res = repair("a:\n  cron: */5 * * * *\n  b: \"hello\n  c: 2\n")
+        self.assertEqual(data_of(res)["a"], {"cron": "*/5 * * * *", "b": "hello", "c": 2})
+        res = repair("```yaml\nhomeassistant:\n  latitude 50.1\n  name: x\n```\n")
+        self.assertEqual(data_of(res)["homeassistant"]["latitude"], 50.1)
+
+
+class AITests(unittest.TestCase):
+    SRC = ("db:\n  password: hunter2\n  url: postgres://bob:s3cr3t@host/x\n"
+           "  environment:\n    - API_TOKEN=abc123\n  bad: [1\n  # api_key: oldkey99\n")
+
+    def setUp(self):
+        os.environ["GEMINI_API_KEY"] = "test"
+        self.addCleanup(os.environ.pop, "GEMINI_API_KEY")
+
+    def test_secrets_never_leave_and_come_back(self):
+        seen = []
+
+        def fake(system, prompt):
+            seen.append(prompt)
+            body = prompt.split("<yaml>\n")[1].split("\n</yaml>")[0]
+            return {"yaml": body.replace("[1", "[1]"), "explanation": ["haakje"]}
+
+        res = ai.ai_repair(self.SRC, ask=fake)
+        for secret in ("hunter2", "s3cr3t", "abc123", "oldkey99"):
+            self.assertNotIn(secret, seen[0])
+            self.assertIn(secret, res["fixed"])
+
+    def test_dropped_placeholder_is_rejected(self):
+        with self.assertRaises(ai.AIError):
+            ai.ai_repair(self.SRC, ask=lambda s, p: {"yaml": "db: {}\n"})
+
+    def test_lost_content_is_reported(self):
+        res = ai.ai_repair("a: 1\nb: 2\n", ask=lambda s, p: {"yaml": "a: 1\n"})
+        self.assertTrue(any("Verdwenen" in w for w in res["warnings"]))
 
 
 if __name__ == "__main__":

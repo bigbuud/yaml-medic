@@ -6,7 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py fixer.py ./
+COPY app.py fixer.py schema.py ai.py ./
 COPY static ./static
 
 RUN useradd --system --no-create-home medic

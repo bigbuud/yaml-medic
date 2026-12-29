@@ -10,15 +10,18 @@ Strategy
                   keep the first one that makes the parser get further. Repeat.
                   Fixes: re-indent, missing space after ':', unquoted values such as
                   "{{ template }}" or "text: with colon".
-  3. homepage   - optional structure-aware re-indent for Homepage services.yaml
+  3. structure  - schema.py: re-indent Compose / Home Assistant / Homepage based on
+                  what the keys mean (also repairs "valid but nonsense" input)
 
 Block scalars (| and >) are never touched, only moved along with their header.
-A valid input is never modified (except BOM / CRLF / NBSP cleanup).
+A valid and sensible input is never modified (except BOM / CRLF / NBSP cleanup).
 """
 import re
 import time
 
 import yaml
+
+import schema
 
 MODES = ("auto", "homepage", "generic")
 KIND_LABELS = {
@@ -31,12 +34,6 @@ KIND_LABELS = {
     "generic": "Algemene YAML",
 }
 
-SERVICE_KEYS = {
-    "icon", "href", "ping", "description", "server", "container", "widget",
-    "siteMonitor", "statusStyle", "showStats", "target", "weight", "abbr",
-}
-IND_GROUP, IND_SERVICE, IND_KEY, IND_WIDGET = 0, 4, 8, 10
-ITEM_RE = re.compile(r"^- [^:#]+:\s*$")
 MAX_CHANGES = 60
 TIME_BUDGET = 6.0  # seconds
 
@@ -185,10 +182,30 @@ def _protected(lines):
     return prot, ranges
 
 
+_FENCE = re.compile(r"^\s*```[\w-]*\s*$")
+_SMART = re.compile(r"^(?P<pre>\s*(?:-\s+)?(?:[^:#'\"]+:\s+)?)[“”„‘’](?P<body>[^“”„\"]*)[“”‘’](?P<post>\s*)$")
+
+
+def _strip_wrapping(lines):
+    """Drop ``` fences and a common left margin (copied from chat / docs)."""
+    used = [l for l in lines if l.strip()]
+    if used and _FENCE.match(used[0]):
+        lines = [l for l in lines if not _FENCE.match(l)]
+        used = [l for l in lines if l.strip()]
+    margin = min((_indent(l) for l in used), default=0)
+    return [l[margin:] for l in lines] if margin else lines
+
+
+def _plain_quotes(line):
+    m = _SMART.match(line)
+    return m["pre"] + _quote(m["body"]) + m["post"] if m else line
+
+
 def _clean_lines(text):
     lines = [_expand_leading(l) for l in light_clean(text).split("\n")]
+    lines = _strip_wrapping(lines)
     prot, _ = _protected(lines)
-    lines = [l if i in prot else l.rstrip() for i, l in enumerate(lines)]
+    lines = [l if i in prot else _plain_quotes(l.rstrip()) for i, l in enumerate(lines)]
     joined = "\n".join(lines).rstrip("\n") + "\n"
     return joined.split("\n")
 
@@ -288,6 +305,42 @@ def _quote_value(line):
     return line[:m.start("val")] + _quote(val) + comment
 
 
+def _fix_alias(line):
+    """`cron: */5` or `host: *.lan` - a '*' or '&' that is not a real alias / anchor."""
+    m = _KV.match(line)
+    if not m or m["val"][0] not in "*&" or re.match(r"^[*&][\w-]+(\s|$)", m["val"]):
+        return None
+    return line[:m.start("val")] + _quote(m["val"])
+
+
+def _fix_unclosed(line):
+    """Close a quote or bracket that was opened on this line and never closed."""
+    m = _KV.match(line)
+    if not m:
+        return None
+    val = m["val"]
+    q = val[0]
+    if q in "\"'":
+        body = val[1:].replace("\\" + q, "").replace("''", "")
+        return line.rstrip() + q if body and q not in body else None
+    if q in "[{" and len(val) > 1 and not val.startswith(("{{", "{%")):
+        close = "]" if q == "[" else "}"
+        if close not in val:
+            return line.rstrip().rstrip(",") + close
+    return None
+
+
+_NO_COLON = re.compile(r"^(?P<pre> *(?:-[ ]+)?)(?P<key>[a-z_][\w.\-]*)(?:[ ]*=[ ]*|[ ]+)(?P<val>[^:]+?)[ ]*$")
+_BARE_KEY = re.compile(r"^ *(?:-[ ]+)?[a-z_][\w\-]*$")
+
+
+def _fix_missing_colon(line):
+    m = _NO_COLON.match(line)
+    if m:
+        return f"{m['pre']}{m['key']}: {m['val']}"
+    return line + ":" if _BARE_KEY.match(line) else None
+
+
 def _progress(lines, err_line):
     _, err, _ = parse("\n".join(lines))
     return err is None or (err["line"] or 0) > err_line
@@ -312,7 +365,7 @@ def _fix_step(lines, err, deadline):
 
     # 1) content fixes first (they never change the structure), 2) then indentation
     for t in targets:
-        for fn in (_fix_colon_space, _quote_value):
+        for fn in (_fix_colon_space, _quote_value, _fix_alias, _fix_unclosed, _fix_missing_colon):
             new = fn(lines[t])
             if new and new != lines[t]:
                 cand = list(lines)
@@ -346,40 +399,6 @@ def solve(lines, deadline):
 
 
 # --------------------------------------------------------------------------
-# homepage-specific re-indent
-# --------------------------------------------------------------------------
-def reindent_homepage(text):
-    """Re-indent by content: group (0) / service (4) / key (8) / widget (10)."""
-    lines = text.split("\n")
-    item_indents = [len(l) - len(l.lstrip()) for l in lines if ITEM_RE.match(l.strip())]
-    group_indent = min(item_indents) if item_indents else 0
-
-    out, in_widget = [], False
-    for raw in lines:
-        s = raw.strip()
-        if not s or s.startswith("#"):
-            out.append(raw.rstrip())
-            continue
-        ind = len(raw) - len(raw.lstrip())
-        if ITEM_RE.match(s):
-            in_widget = False
-            out.append(" " * (IND_GROUP if ind <= group_indent else IND_SERVICE) + s)
-            continue
-        if s.startswith("- "):
-            out.append(" " * (IND_WIDGET + 2) + s)
-            continue
-        key = s.split(":", 1)[0].strip()
-        if key in SERVICE_KEYS:
-            in_widget = key == "widget"
-            out.append(" " * IND_KEY + s)
-        elif in_widget:
-            out.append(" " * IND_WIDGET + s)
-        else:
-            out.append(" " * IND_KEY + s)
-    return "\n".join(out)
-
-
-# --------------------------------------------------------------------------
 # kind detection + warnings
 # --------------------------------------------------------------------------
 def detect_kind(text):
@@ -395,12 +414,16 @@ def detect_kind(text):
         return "esphome"
     if has(r"^jobs:") and has(r"^(on|'on'|\"on\"):"):
         return "actions"
-    if has(r"^services:\s*$"):
+    if has(r"^\s*services:\s*$") and has(r"^\s*(image|build)\s*:"):
         return "compose"
-    if (has(r"^-\s+[^:#]+:\s*$")
-            and has(r"^\s+(icon|href|widget|ping|siteMonitor|showStats|statusStyle):")
+    if (has(r"^\s*-\s+[^:#]+:\s*$")
+            and has(r"^\s*(icon|href|widget|ping|siteMonitor|showStats|statusStyle):")
             and not has(r"^\s*-\s+(abbr|icon|href|description)\s*:")):
         return "homepage"
+    if has(r"^\s*-\s+(alias|id)\s*:") and has(r"^\s*(triggers?|actions?|sequence)\s*:"):
+        return "homeassistant"
+    if has(r"^homeassistant:"):
+        return "homeassistant"
     score = 0
     tops = {m.group(1) for l in lines for m in [re.match(r"^([A-Za-z_]+):", l)] if m}
     score += len(tops & HA_TOP)
@@ -437,9 +460,6 @@ def _homepage_warnings(data):
             widget = body.get("widget")
             if widget is not None and (not isinstance(widget, dict) or "type" not in widget):
                 w.append(f"Widget van '{sname}' mist 'type:'.")
-            stray = [k for k in body if k not in SERVICE_KEYS]
-            if stray:
-                w.append(f"Service '{sname}' heeft onbekende sleutel(s): {', '.join(map(str, stray))}.")
     return w
 
 
@@ -453,16 +473,8 @@ def _compose_warnings(text, data):
         if m:
             w.append(f"Regel {i}: '{m[1]}:{m[2]}' wordt door YAML als getal gelezen. "
                      f"Zet het tussen aanhalingstekens: \"{m[1]}:{m[2]}\".")
-    if isinstance(data, dict):
-        services = data.get("services")
-        if isinstance(services, dict):
-            for name, svc in services.items():
-                if not isinstance(svc, dict):
-                    w.append(f"Service '{name}' is leeg of heeft een vreemde vorm.")
-                elif not ({"image", "build", "extends"} & set(svc)):
-                    w.append(f"Service '{name}' heeft geen 'image' of 'build'.")
-        if "version" in data:
-            w.append("Tip: 'version:' is verouderd in Docker Compose v2 en mag weg.")
+    if isinstance(data, dict) and "version" in data:
+        w.append("Tip: 'version:' is verouderd in Docker Compose v2 en mag weg.")
     return w
 
 
@@ -474,7 +486,8 @@ def _warnings(kind, text, docs, dups):
         w += _homepage_warnings(data)
     elif kind == "compose":
         w += _compose_warnings(text, data)
-    return w[:15]
+    structural = schema.lint(kind, text, data)
+    return (structural + [x for x in w if x not in structural])[:15]
 
 
 # --------------------------------------------------------------------------
@@ -502,42 +515,84 @@ def _result(status, ok, fixed, error, warnings, changes, total, kind):
             "kind": kind, "kind_label": KIND_LABELS[kind]}
 
 
+def _quote_ports(text):
+    """`- 22:22` is read by YAML 1.1 as the number 1342: quote it."""
+    lines, notes, section = text.split("\n"), [], None
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*([A-Za-z_]+):", line)
+        if m:
+            section = m[1]
+        p = re.match(r"^(\s*-\s+)([0-5]?\d:[0-5]?\d)(\s*(?:#.*)?)$", line)
+        if p and section == "ports":
+            lines[i] = f'{p[1]}"{p[2]}"{p[3]}'
+            notes.append(f"Regel {i + 1}: poort {p[2]} tussen aanhalingstekens gezet (anders leest YAML een getal).")
+    return "\n".join(lines), notes
+
+
+def _score(kind, text):
+    """Lower is better; None = does not parse."""
+    docs, err, dups = parse(text)
+    if err:
+        return None
+    data = docs[0] if docs else None
+    return len(schema.lint(kind, text, data)) + len(dups)
+
+
 def repair(text, mode="auto"):
-    """Return a result dict. Valid input is returned untouched."""
+    """Return a result dict. Input that is valid and sensible is returned untouched."""
     mode = mode if mode in MODES else "auto"
     deadline = time.monotonic() + TIME_BUDGET
-    kind_of = (lambda t: "homepage") if mode == "homepage" else detect_kind
-
-    docs, err, dups = parse(text)
-    if err is None and light_clean(text) == text:
-        kind = kind_of(text)
-        return _result("valid", True, text, None, _warnings(kind, text, docs, dups), [], 0, kind)
-
     base_lines = _clean_lines(text)
     base = "\n".join(base_lines)
-    kind = kind_of(base)
+    kind = "homepage" if mode == "homepage" else detect_kind(base)
+    if mode == "generic" and kind == "homepage":
+        kind = "generic"
 
-    candidates = []
-    if parse_error(base) is None:
-        candidates.append(base)
-    if kind == "homepage" and mode != "generic":
-        candidates.append("\n".join(_clean_lines(reindent_homepage(base))))
-    solved_lines, solve_err = solve(base_lines, deadline)
-    solved = "\n".join(solved_lines)
-    candidates.append(solved)
+    docs, err, dups = parse(text)
+    untouched_ok = (err is None and light_clean(text) == text
+                    and not schema.lint(kind, text, docs[0] if docs else None))
+    if untouched_ok and not (kind == "compose" and _quote_ports(text)[1]):
+        return _result("valid", True, text, None, _warnings(kind, text, docs, dups), [], 0, kind)
 
-    best = None
-    for cand in candidates:
-        d, e, du = parse(cand)
-        if e:
-            continue
-        w = _warnings(kind, cand, d, du)
-        if best is None or len(w) < len(best[1]):
-            best = (cand, w)
+    candidates = [base]
+    rebuilt = None
+    if _score(kind, base) != 0:
+        rebuilt = schema.rebuild(kind, base)
+        if rebuilt:
+            candidates.append("\n".join(_clean_lines(rebuilt)))
+    solve_err = None
+    if parse_error(base) is not None:
+        solved_lines, solve_err = solve(base_lines, deadline)
+        solved = "\n".join(solved_lines)
+        candidates.append(solved)
+        if solve_err is None:
+            again = schema.rebuild(kind, solved) if _score(kind, solved) else None
+            if again:
+                candidates.append(again)
+        if rebuilt and parse_error(rebuilt) is not None:  # first structure, then content
+            lines2, e2 = solve(_clean_lines(rebuilt), deadline)
+            if e2 is None:
+                candidates.append("\n".join(lines2))
+    else:
+        solved = base
 
-    if best is None:
+    scored = []
+    for n, cand in enumerate(candidates):
+        score = _score(kind, cand)
+        if score is not None:
+            moved = sum(a != b for a, b in zip(base.split("\n"), cand.split("\n")))
+            structural = bool(rebuilt) and n == 1
+            scored.append((score, not structural, moved, n, cand))
+
+    if not scored:
         return _result("failed", False, solved, solve_err or err, [], [], 0, kind)
 
-    fixed, warns = best
+    score, *_, fixed = min(scored)
+    notes = []
+    if kind == "compose":
+        fixed, notes = _quote_ports(fixed)
+    d, _, du = parse(fixed)
+    warns = notes + _warnings(kind, fixed, d, du)
     changes, total = _changes(text, fixed)
-    return _result("fixed", True, fixed, None, warns, changes, total, kind)
+    status = "suspect" if schema.lint(kind, fixed, d[0] if d else None) else ("fixed" if total or fixed != text else "valid")
+    return _result(status, status != "suspect", fixed, None, warns, changes, total, kind)

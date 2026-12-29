@@ -7,6 +7,10 @@ services:
     ports:
       - "2222:2222"
     restart: unless-stopped
+    environment:
+      # Optional AI repair. Put GEMINI_API_KEY=... in a .env file next to this one.
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.8-flash}
     # Optional: show up automatically in Homepage (docker integration)
     # labels:
     #   - homepage.group=Tools

@@ -8,6 +8,7 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import ai
 from fixer import repair
 
 PORT = int(os.environ.get("PORT", "2222"))
@@ -26,7 +27,7 @@ FILES = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "YAMLMedic/1.1"
+    server_version = "YAMLMedic/2.0"
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", cacheable=False):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -34,7 +35,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "public, max-age=86400" if cacheable else "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(data)
 
@@ -45,18 +45,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, (STATIC / name).read_bytes(), ctype, cacheable)
         if path == "/health":
             return self._send(200, '{"status":"ok"}')
+        if path == "/api/config":
+            return self._send(200, json.dumps({"ai": bool(ai.api_key()), "model": ai.model()}))
         self._send(404, '{"error":"not found"}')
 
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
     def do_POST(self):
-        if self.path != "/api/fix":
+        if self.path not in ("/api/fix", "/api/ai"):
             return self._send(404, '{"error":"not found"}')
+        # No CORS + JSON only: other websites cannot use this server (or your Gemini key).
+        ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self._send(415, '{"error":"Content-Type moet application/json zijn"}')
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -70,7 +69,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError
         except (ValueError, KeyError, TypeError):
             return self._send(400, '{"error":"expected JSON {\\"yaml\\": \\"...\\", \\"mode\\": \\"auto|homepage|generic\\"}"}')
-        result = repair(text, payload.get("mode", "auto"))
+        mode = payload.get("mode", "auto")
+        if self.path == "/api/ai":
+            try:
+                result = ai.ai_repair(text, mode)
+            except ai.AIError as exc:
+                return self._send(502, json.dumps({"error": str(exc)}, ensure_ascii=False))
+        else:
+            result = repair(text, mode)
         self._send(200, json.dumps(result, ensure_ascii=False))
 
     def log_message(self, fmt, *args):  # keep content out of logs

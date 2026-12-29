@@ -54,6 +54,8 @@
   .notes { padding: 0 20px 24px; display: grid; gap: 12px; }
   .box { border-radius: 10px; padding: 10px 14px; font-size: 14px; }
   .box.err { background: var(--badbg); color: var(--bad); }
+  .box.note { background: var(--infobg); color: var(--info); }
+  button:disabled { opacity: .6; cursor: wait; }
   .box.warn { background: var(--warnbg); color: var(--warn); }
   .box ul { margin: 6px 0 0; padding-left: 20px; }
   details { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; }
@@ -76,6 +78,7 @@
     <option value="homepage">Homepage services.yaml forceren</option>
     <option value="generic">Algemeen (zonder Homepage-herstel)</option>
   </select>
+  <button id="ai" hidden>✨ Repareer met AI</button>
 </header>
 
 <main>
@@ -94,6 +97,7 @@
 
 <div class="notes">
   <div id="err" class="box err" hidden></div>
+  <div id="expl" class="box note" hidden></div>
   <div id="warn" class="box warn" hidden></div>
   <details id="chg" hidden><summary id="chgTitle"></summary><div class="chg" id="chgList"></div></details>
 </div>
@@ -110,7 +114,8 @@ async function run() {
   const text = input.value;
   if (!text.trim()) {
     output.value = ""; badge($("inBadge"), "idle", "leeg"); badge($("outBadge"), "idle", "wacht");
-    ["err", "warn", "chg", "kind"].forEach((i) => ($(i).hidden = true));
+    seq++;
+    ["err", "warn", "chg", "kind", "expl"].forEach((i) => ($(i).hidden = true));
     return;
   }
   const mine = ++seq;
@@ -121,11 +126,16 @@ async function run() {
     res = await r.json();
   } catch (e) { return badge($("outBadge"), "bad", "server niet bereikbaar"); }
   if (mine !== seq) return;
+  render(res);
+}
 
+function render(res) {
+  $("expl").hidden = true;
   output.value = res.fixed || "";
   badge($("inBadge"), res.status === "valid" ? "ok" : "bad", res.status === "valid" ? "geldig" : "fout gevonden");
   badge($("outBadge"), res.ok ? "ok" : "bad",
-        res.status === "valid" ? "ongewijzigd" : res.ok ? "hersteld" : "niet volledig hersteld");
+        res.status === "valid" ? "ongewijzigd" : res.status === "suspect" ? "geldig, maar structuur klopt niet"
+        : res.ok ? "hersteld" : "niet volledig hersteld");
 
   const kind = $("kind");
   if (res.kind_label) { kind.hidden = false; kind.textContent = "Herkend: " + res.kind_label; } else kind.hidden = true;
@@ -154,6 +164,39 @@ async function run() {
       `<div><span class="n"></span><span class="a">+ ${esc(c.after)}</span></div>`).join("");
   } else chg.hidden = true;
 }
+
+async function runAI() {
+  const text = input.value, btn = $("ai");
+  if (!text.trim()) return;
+  clearTimeout(timer);
+  const mine = ++seq;
+  btn.disabled = true; badge($("outBadge"), "idle", "AI denkt na...");
+  try {
+    const r = await fetch("/api/ai", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ yaml: text, mode: $("mode").value }) });
+    const res = await r.json();
+    if (mine !== seq) return;
+    if (!r.ok) {
+      badge($("outBadge"), "bad", "AI mislukt");
+      $("err").hidden = false; $("err").textContent = res.error;
+      return;
+    }
+    render(res);
+    badge($("outBadge"), "ok", "hersteld met AI");
+    const box = $("expl");
+    box.hidden = false;
+    box.innerHTML = `<strong>${esc(res.model)}</strong> (${res.masked} geheime waarde(n) gemaskeerd verzonden). Controleer het resultaat.<ul>` +
+      res.explanation.map((w) => `<li>${esc(w)}</li>`).join("") + "</ul>";
+  } catch (e) {
+    badge($("outBadge"), "bad", "server niet bereikbaar");
+  } finally { btn.disabled = false; }
+}
+
+$("ai").addEventListener("click", runAI);
+fetch("/api/config").then((r) => r.json()).then((c) => {
+  $("ai").hidden = !c.ai;
+  $("ai").title = "Stuurt de YAML (wachtwoorden en tokens gemaskeerd) naar Google Gemini: " + c.model;
+}).catch(() => {});
 
 function schedule() { clearTimeout(timer); timer = setTimeout(run, 300); }
 input.addEventListener("input", schedule);

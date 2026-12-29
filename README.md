@@ -10,7 +10,9 @@ ESPHome, Homepage**, Kubernetes, GitHub Actions, or anything else.
 - Runs on port **2222**, no database, no accounts
 - Dutch UI, dark/light aware, works on plain `http://` on your LAN (copy button has a fallback)
 - Detects what kind of file you pasted and shows it ("Herkend: Docker Compose / Dockhand")
-- Valid YAML is **never modified**
+- Valid and sensible YAML is **never modified**
+- Also catches YAML that parses but is structurally wrong (a flattened compose file, an over-indented port)
+- Optional **AI repair** with Google Gemini
 - Shows exactly which lines were changed, and warns about things that parse but are probably wrong
 - Nothing is stored or logged; requests are handled in memory
 
@@ -24,6 +26,10 @@ ESPHome, Homepage**, Kubernetes, GitHub Actions, or anything else.
 | Colon inside a plain value | `name: Energy: total` | `name: "Energy: total"` |
 | Missing space after colon | `image:nginx` (when it breaks parsing) | `image: nginx` |
 | BOM, CRLF, non-breaking spaces, trailing spaces | pasted from Word / chat apps | cleaned |
+| Lost or wrong indentation (Compose, Home Assistant) | everything pasted flush left | rebuilt from the meaning of the keys |
+| Unclosed quote / bracket, missing colon | `latitude 50.1` | `latitude: 50.1` |
+| `*` values that are not aliases | `cron: */5 * * * *` | quoted |
+| Markdown fences, curly quotes | copied from chat or docs | removed / straightened |
 | Homepage `services.yaml` layout | widget keys at the wrong level | group `0`, service `4`, keys `8`, widget keys `10` |
 
 The result is only offered when it parses as valid YAML. If it cannot be fully repaired you get the
@@ -40,6 +46,23 @@ moved along with their parent. Custom tags like `!secret`, `!include` and `!lamb
 
 > The re-indenting is heuristic. Structure that was ambiguous in the input can end up differently than
 > you meant, so check the "changes" list before you paste the result back.
+
+## AI repair (optional)
+
+For files the local rules cannot solve. Create a key in [Google AI Studio](https://aistudio.google.com/apikey)
+and put it in a `.env` file next to `docker-compose.yml` (never commit it):
+
+```
+GEMINI_API_KEY=your-key
+# GEMINI_MODEL=gemini-3.8-flash
+```
+
+A **"Repareer met AI"** button then appears. Nothing is sent to Google unless you click it.
+Before sending, values of keys such as password, token, key, user and email, credentials in URLs,
+private keys and long random strings are replaced by placeholders and put back afterwards.
+This is pattern based, so it can miss a secret with an unusual name; hostnames and IP addresses are
+sent as they are. The answer is only accepted when it parses, and words that disappeared or appeared
+are listed as a warning. On a free-tier key Google may use submitted data to improve its products.
 
 ## Run it
 
@@ -118,7 +141,9 @@ curl -s localhost:2222/api/fix \
 
 `mode`: `auto` (default), `homepage` (force Homepage layout), `generic` (no Homepage-specific repair).
 
-Response: `status` (`valid` | `fixed` | `failed`), `fixed`, `error`, `warnings`, `changes`,
+`POST /api/ai` takes the same body and adds `explanation`, `masked` and `model` to the response.
+
+Response: `status` (`valid` | `fixed` | `suspect` | `failed`), `fixed`, `error`, `warnings`, `changes`,
 `changes_total`, `kind`, `kind_label`.
 
 ## Development
